@@ -11,6 +11,7 @@ Complete, unexpired result payloads in notifications may be used directly. **Sig
 - Domain-neutral `itemKey`, such as `ci:run-42` or `task:example-42`; legacy six-digit item IDs remain supported.
 - Exact routing by `targetKind + targetId + runId + nonce`; ambiguous same-cwd main sessions are rejected.
 - `notify_subagent` steers live durable workers without restarting them. An armed watcher handoff additionally uses `arm_notification_wait` and a live producer marker.
+- `notify_heartbeat` lets main sessions and workers autonomously schedule periodic self-wakeups (default 30 minutes / 1800s, skipped whenever the session has active work/pending messages, persisted atomically under `<state>/heartbeats/`).
 - Receiver-owned worker registrations survive a prepared parent exit without restarting workers; exact task/PID/cwd/key-set/freshness checks remain mandatory.
 - Persistent main run identity and a POSIX exclusive controller guardian allow recovery of offline events for the same canonical session.
 - Durable inflight journals and **session-disk receipt ACKs**, rather than sender/queue acceptance, govern delivery acknowledgment and replay.
@@ -40,7 +41,7 @@ Its current documented requirements are Pi **0.80+** and Node.js **22+**; use th
 
 Notification routing is independent of the MCP client. Native Pi MCP/codemode and an older adapter can both supply watcher producer handles; this package does not require `pi-mcp-adapter`, create MCP connections, or start a service per worker. Pass the exact task/item/generation and producer marker to the same wait protocol below. A transport reconnect or `/reload` is not proof that an external job completed.
 
-Use the existing `notify_subagent` and `arm_notification_wait` tools directly, or discover their current codemode identifiers. Do not copy adapter-specific `mcpScript` result envelopes into the native tool path. These notes describe integration only; they do not add official Pi Durable, alter leases, or change the at-least-once receipt contract.
+Use the existing `notify_subagent`, `arm_notification_wait`, and `notify_heartbeat` tools directly, or discover their current codemode identifiers. Do not copy adapter-specific `mcpScript` result envelopes into the native tool path. These notes describe integration only; they do not add official Pi Durable, alter leases, or change the at-least-once receipt contract.
 
 ## Main-agent tool: steering vs. watcher handoff
 
@@ -70,6 +71,24 @@ With current durable, every worker automatically owns `worker:<taskId>`. If `ite
 - Optional `state` defaults to `main.followup`; `level` is `yellow` (default) or `red`. A successful tool result means **published**, not received or completed.
 
 Use `notify_subagent` for instructions to a live worker. Use `subagent_reload` only to resume a finished/paused worker or when a process restart is needed to load changed tools, extensions or MCP runtime. A worker reload is not a worker-preserving upgrade.
+
+## Autonomous periodic heartbeat: `notify_heartbeat`
+
+Both main sessions and subagent workers register `notify_heartbeat` so a session can periodically wake itself up to check task progress without foreground `sleep`/polling loops until explicitly stopped (`action: "stop"`):
+
+```json
+{
+  "action": "start",
+  "intervalSeconds": 1800,
+  "message": "Check background task progress; call notify_heartbeat(action=\"stop\") once finished"
+}
+```
+
+- `action`: `"start"` | `"stop"` | `"status"`. Loops periodically until `action: "stop"` (or until an optional `maxTicks` `1..10000` limit is reached).
+- `intervalSeconds`: Interval in seconds (default `1800` = 30 minutes, minimum `5`, maximum `86400`).
+- `itemKey` / `message`: Optional context tag and reminder text injected on each heartbeat tick.
+- **Activity skip**: If a tick fires while the session has active work (running a turn, non-idle, pending host messages, unconsumed follow-up, or queued external events), the notification is simply not sent and the fixed schedule advances to the next interval without resetting on intermediate turns.
+- **Persistence across reload/restart**: Schedules are atomically persisted under `<state>/heartbeats/` and automatically restored after `/reload` or canonical session resume; workers with an active heartbeat also hold `agent_end` open between ticks.
 
 ## Sender CLI
 
@@ -290,6 +309,7 @@ Actionable/terminal events and matching lease wake-ups flush promptly; ordinary 
 | `PI_AGENT_NOTIFY_SCAN_MS` | `2000`: scan interval, minimum `50` ms |
 | `PI_AGENT_NOTIFY_BATCH_MS` | `15000`: batch window, minimum `0` ms |
 | `PI_AGENT_NOTIFY_DEDUP_MS` | `1800000`: semantic cooldown, minimum `1000` ms |
+| `PI_AGENT_NOTIFY_MIN_HEARTBEAT_SECONDS` | `5`: minimum allowed heartbeat interval in seconds (`0.02` minimum for tests) |
 | `PI_SUBAGENT_TASK_ID` | Set by durable for worker routing; unset for main sessions |
 
 Keep common inbox/state overrides across sender, parent and workers; export them **before** starting those processes. `PI_CODING_AGENT_DIR` is durable/Pi configuration, not a replacement for notify's independent state-root override.
@@ -303,6 +323,7 @@ Important paths:
 - `<state>/main-identities/`: persistent main identities and controller lock files.
 - `<state>/outbox/`, `sender-state.json`, `sender-state.lock`: durable sender publication/sequence history.
 - `<state>/inflight/` and `dedup/`: recoverable pending/inflight events and receipt-acknowledged dedup state.
+- `<state>/heartbeats/`: persistent autonomous periodic heartbeat schedules.
 - `<state>/quarantine/`: invalid/mismatched envelopes with reason files.
 
 Private directories/files are created with restrictive permissions. Stale temporary/processing files, dead main registrations and orphan worker inboxes are cleaned conservatively; registered workers are not removed by orphan cleanup. Bookkeeping dotfiles are **never** collected as inbound envelopes. Do not delete state/lock/lease files to force recovery; inspect logs and authoritative state first.

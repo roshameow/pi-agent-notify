@@ -10,6 +10,8 @@ This section describes the current source changes, not a published release. No r
 
 ### Added / 新增能力
 
+- **Autonomous periodic session heartbeat (`notify_heartbeat`):** both main sessions and subagent workers can call `notify_heartbeat` (`start`/`stop`/`status`) to schedule periodic self-wakeups (default `1800` seconds / 30 minutes) without foreground polling loops. Active schedules persist atomically under `<state>/heartbeats/` across `/reload` and canonical session resume, hold worker `agent_end` open between ticks, and skip sending whenever the session already has active turns or pending messages.
+  **自主定时心跳工具（`notify_heartbeat`）：** 主会话与 subagent worker 均可主动调用 `notify_heartbeat`（`start`/`stop`/`status`）设置固定间隔的自唤醒心跳（默认 `1800` 秒 / 30 分钟），无需前台轮询。调度状态原子持久化在 `<state>/heartbeats/` 中以支持 `/reload` 与 canonical 会话恢复接续，worker 存在活动心跳时在 `agent_end` 自动保活等待下次唤醒，并在会话自身有活动或待处理消息时跳过发送。
 - **Persistent exact main identity:** persist canonical session file/cwd/session ID with runId/nonce; restore that identity on a same-session cold start and preserve an already-live identity on first in-process migration.
   **持久精确主身份：** 保存 canonical session 文件/cwd/session ID 与 runId/nonce；同会话 cold start 恢复原身份，首次进程内迁移保留已有存活身份。
 - **Exclusive main controller:** a packaged Python guardian holds POSIX `flock` through a private pipe, releases on parent exit/crash, and prevents competing same-session receivers. Controller exclusion requests Pi shutdown instead of merely reporting an extension error.

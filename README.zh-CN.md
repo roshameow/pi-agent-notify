@@ -11,6 +11,7 @@
 - 领域无关的 `itemKey`，例如 `ci:run-42`、`task:example-42`；兼容旧六位数字事项 ID。
 - 按 `targetKind + targetId + runId + nonce` 精确路由；同一 cwd 下多个主会话时拒绝歧义路由。
 - `notify_subagent` 向存活 durable worker 追加指令，无需重启。已武装的 watcher 交接还需要 `arm_notification_wait` 和存活 producer 的 marker。
+- `notify_heartbeat` 支持主会话和 worker 自主启动周期性自唤醒心跳（默认 30 分钟 / 1800 秒，会话有活动时不发送，调度原子持久化在 `<state>/heartbeats/`）。
 - Receiver-owned worker 注册在完成准备的父进程退出后仍有效，无需重启 worker；仍严格校验 task/PID/cwd/key 集合及新鲜度。
 - 持久化主会话运行身份与 POSIX 排他 controller guardian，支持同一 canonical session 的离线事件恢复。
 - 使用持久化 inflight journal 与 **会话磁盘 receipt ACK** 决定确认和重放，而非把 sender 发布或队列接收当作确认。
@@ -40,7 +41,7 @@ pi install git:github.com/roshameow/pi-subagent-durable
 
 通知路由独立于 MCP 客户端。原生 Pi MCP/codemode 与旧 adapter 都可以提供 watcher 的 producer handle；本包不依赖 `pi-mcp-adapter`，不建立 MCP 连接，也不为每个 worker 启动服务。将精确 task/item/generation 与 producer marker 交给下述同一等待协议。传输重连或 `/reload` 不是外部任务已完成的证明。
 
-继续使用已有的 `notify_subagent`、`arm_notification_wait` 工具，或发现其当前 codemode identifier；不要将旧 `mcpScript` 的结果 envelope 套到原生调用。本节仅说明集成，不引入官方 Pi Durable，不改 lease 或 at-least-once receipt 口径。
+继续使用已有的 `notify_subagent`、`arm_notification_wait`、`notify_heartbeat` 工具，或发现其当前 codemode identifier；不要将旧 `mcpScript` 的结果 envelope 套到原生调用。本节仅说明集成，不引入官方 Pi Durable，不改 lease 或 at-least-once receipt 口径。
 
 ## 主会话工具：普通 steering 与 watcher 交接
 
@@ -70,6 +71,24 @@ pi install git:github.com/roshameow/pi-subagent-durable
 - 可选 `state` 默认 `main.followup`；`level` 为 `yellow`（默认）或 `red`。工具成功只表示 **已发布**，不表示已收到或已完成。
 
 向存活 worker 追加指令应使用 `notify_subagent`。只有恢复已结束/暂停的 worker，或必须重启进程以加载变更后的 tools、extensions、MCP runtime 时，才使用 `subagent_reload`。Worker reload 不属于保留 worker 的升级。
+
+## 自主定时心跳：`notify_heartbeat`
+
+主会话与 subagent worker 均注册 `notify_heartbeat`，用于让当前会话在无需前台 `sleep`/轮询的情况下，按固定间隔自主唤醒自己巡检任务进度或外部状态，直到显式停止（`action: "stop"`）：
+
+```json
+{
+  "action": "start",
+  "intervalSeconds": 1800,
+  "message": "检查后台任务和子代理进度；若已全部完成请调用 notify_heartbeat(action=\"stop\")"
+}
+```
+
+- `action`：`"start"` | `"stop"` | `"status"`。默认循环执行直到调用 `action: "stop"`；如需自动封顶，可传可选的 `maxTicks`（`1..10000`）。
+- `intervalSeconds`：心跳间隔（秒，默认 `1800` 即 30 分钟，最小 `5` 秒、最大 `86400` 秒）。
+- `itemKey` / `message`：可选上下文标识与每次唤醒注入的用户消息内容。
+- **有活动时不发送**：到达心跳点时，若会话正在运行 turn、非 idle、或已有待处理的 follow-up / pending 消息 / 待刷新的外部事件，则跳过本次发送并继续按固定间隔排期下一次，不会触发消息堆积（中间有活动也不会额外重置周期）。
+- **跨重载/重启持久化**：调度状态原子持久化在 `<state>/heartbeats/`，`/reload` 或同一 canonical 会话恢复后自动接续；worker 在存在活动心跳时也会在 `agent_end` 自动保活等待下次心跳。
 
 ## Sender CLI
 
@@ -290,6 +309,7 @@ Actionable/terminal 事件和匹配 lease 的唤醒会尽快 flush；普通非�
 | `PI_AGENT_NOTIFY_SCAN_MS` | `2000`：扫描间隔，最小 `50` ms |
 | `PI_AGENT_NOTIFY_BATCH_MS` | `15000`：批处理窗口，最小 `0` ms |
 | `PI_AGENT_NOTIFY_DEDUP_MS` | `1800000`：语义去重 cooldown，最小 `1000` ms |
+| `PI_AGENT_NOTIFY_MIN_HEARTBEAT_SECONDS` | `5`：自主心跳允许的最小间隔秒数，最小 `0.02` 秒（测试用） |
 | `PI_SUBAGENT_TASK_ID` | Durable 为 worker 设置；主会话不设置 |
 
 Sender、父进程、worker 必须使用一致的 inbox/state 覆盖；应在启动这些进程 **之前** export。`PI_CODING_AGENT_DIR` 是 durable/Pi 配置，不能替代 notify 独立的 state-root 覆盖。
@@ -303,6 +323,7 @@ Sender、父进程、worker 必须使用一致的 inbox/state 覆盖；应在启
 - `<state>/main-identities/`：持久主身份与 controller lock 文件。
 - `<state>/outbox/`、`sender-state.json`、`sender-state.lock`：持久 sender 发布/序号历史。
 - `<state>/inflight/` 与 `dedup/`：可恢复 pending/inflight 事件及 receipt 确认后的去重状态。
+- `<state>/heartbeats/`：持久自主定时心跳调度文件。
 - `<state>/quarantine/`：无效/不匹配 envelope 及原因文件。
 
 私有目录/文件以限制性权限创建。保守清理陈旧 temp/processing 文件、死亡 main 注册和孤立 worker inbox；孤立清理不会删除注册中的 worker。Bookkeeping dotfile **绝不** 作为入站 envelope 收集。不要删除 state/lock/lease 文件强制恢复；先检查日志和权威状态。

@@ -15,6 +15,7 @@ const MAIN_REGISTRY_DIR = path.join(INBOX_ROOT, ".main-sessions");
 const MAIN_PENDING_DIR = path.join(INBOX_ROOT, "main-pending");
 const WORKER_REGISTRY = path.join(INBOX_ROOT, ".active-workers.json");
 const MAIN_IDENTITY_DIR = path.join(STATE_ROOT, "main-identities");
+const HEARTBEAT_DIR = path.join(STATE_ROOT, "heartbeats");
 const OFFLINE_IDENTITY_MS = 24 * 60 * 60 * 1000;
 const WAIT_LEASE_FILE = ".notification-wait-lease";
 const RECEIVER_IDENTITY_FILE = ".receiver-identity.json";
@@ -26,6 +27,9 @@ const MAIN_HEARTBEAT_MS = 15000;
 const LIVE_HEARTBEAT_MS = 90000;
 const MIN_WAIT_LEASE_SECONDS = 30;
 const MAX_WAIT_LEASE_SECONDS = 24 * 60 * 60;
+const MIN_HEARTBEAT_SECONDS = Math.max(0.02, Number(process.env.PI_AGENT_NOTIFY_MIN_HEARTBEAT_SECONDS || 5));
+const MAX_HEARTBEAT_SECONDS = 24 * 60 * 60;
+const DEFAULT_HEARTBEAT_SECONDS = 1800;
 const FUTURE_SKEW_MS = 5 * 60 * 1000;
 const MAX_AGE_BY_LEVEL: Record<string, number> = {
 	green: 6 * 60 * 60 * 1000,
@@ -88,6 +92,24 @@ interface DedupState {
 	streams: Record<string, { sequence: number; occurredAt: number }>;
 }
 
+interface HeartbeatSchedule {
+	version: 1;
+	scheduleId: string;
+	targetKind: "main" | "worker";
+	targetId: string;
+	runId: string;
+	nonce: string;
+	cwd: string;
+	itemKey: string;
+	message: string;
+	intervalMs: number;
+	maxTicks?: number;
+	tickCount: number;
+	startedAt: number;
+	nextTickAt: number;
+	lastTickAt?: number;
+}
+
 let currentCtx: any = null;
 let receiverEnabled = false;
 let controller: ChildProcess | null = null;
@@ -105,12 +127,16 @@ let pendingScopeDir = "";
 let pendingEvents: NotifyEvent[] = [];
 let pendingEventIds = new Set<string>();
 let followUpOutstanding = false;
+let agentBusy = false;
+let inAgentEndHold = false;
 let activeWaitLease: WaitLease | null = null;
 let lastEventReleasedLease: WaitLease | null = null;
 let lastEventReleasedAutoRearmed = false;
 let lastReleasedReason = "";
 let waitLeaseResolve: (() => void) | null = null;
 let waitLeaseTimer: ReturnType<typeof setTimeout> | null = null;
+let activeHeartbeat: HeartbeatSchedule | null = null;
+let heartbeatTickTimer: ReturnType<typeof setTimeout> | null = null;
 let scanTimer: ReturnType<typeof setInterval> | null = null;
 let batchTimer: ReturnType<typeof setTimeout> | null = null;
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -282,6 +308,16 @@ function rearmReleasedLeaseIfProducerAlive(): WaitLease | null {
 	} catch { return null; }
 }
 
+function releaseAgentEndHold(): void {
+	if (waitLeaseTimer) {
+		clearTimeout(waitLeaseTimer);
+		waitLeaseTimer = null;
+	}
+	const resolve = waitLeaseResolve;
+	waitLeaseResolve = null;
+	if (resolve) resolve();
+}
+
 function clearWaitLease(reason: string): void {
 	if (waitLeaseTimer) clearTimeout(waitLeaseTimer);
 	waitLeaseTimer = null;
@@ -294,10 +330,144 @@ function clearWaitLease(reason: string): void {
 	}
 	removeWaitLeaseFile();
 	activeWaitLease = null;
-	const resolve = waitLeaseResolve;
-	waitLeaseResolve = null;
-	if (resolve) resolve();
+	releaseAgentEndHold();
 	log(`wait lease released task=${SUBAGENT_TASK_ID || "main"} reason=${reason}`);
+}
+
+function heartbeatTargetId(): string {
+	return SUBAGENT_TASK_ID || currentSessionId || "unbound";
+}
+
+function heartbeatPath(): string {
+	return path.join(HEARTBEAT_DIR, `${hash(`${SUBAGENT_TASK_ID ? "worker" : "main"}:${heartbeatTargetId()}`).slice(0, 24)}.json`);
+}
+
+function saveHeartbeatSchedule(schedule: HeartbeatSchedule): void {
+	atomicWriteJson(heartbeatPath(), schedule);
+}
+
+function removeHeartbeatScheduleFile(): void {
+	try { fs.rmSync(heartbeatPath(), { force: true }); } catch {}
+}
+
+function clearHeartbeatTickTimer(): void {
+	if (heartbeatTickTimer) clearTimeout(heartbeatTickTimer);
+	heartbeatTickTimer = null;
+}
+
+function stopHeartbeat(reason: string): HeartbeatSchedule | null {
+	clearHeartbeatTickTimer();
+	const prev = activeHeartbeat;
+	activeHeartbeat = null;
+	removeHeartbeatScheduleFile();
+	if (prev) log(`heartbeat stopped target=${heartbeatTargetId()} itemKey=${prev.itemKey} ticks=${prev.tickCount} reason=${reason}`);
+	if (SUBAGENT_TASK_ID && !activeWaitLease) releaseAgentEndHold();
+	return prev;
+}
+
+function formatHeartbeatTick(schedule: HeartbeatSchedule, reachedMax: boolean): string {
+	const intervalSec = schedule.intervalMs >= 1000
+		? `${Number((schedule.intervalMs / 1000).toFixed(2))}s`
+		: `${schedule.intervalMs}ms`;
+	const tickLabel = schedule.maxTicks ? `tick #${schedule.tickCount}/${schedule.maxTicks}` : `tick #${schedule.tickCount}`;
+	const hint = reachedMax
+		? "final tick reached; heartbeat automatically stopped"
+		: `every ${intervalSec}; call notify_heartbeat with action="stop" when done`;
+	return `[agent-notify]\n⏱️ [self-heartbeat] [${schedule.itemKey}] [${tickLabel} | ${hint}] ${schedule.message}`;
+}
+
+function armHeartbeatTickTimer(): void {
+	clearHeartbeatTickTimer();
+	if (!receiverEnabled || !activeHeartbeat) return;
+	const delay = Math.max(10, activeHeartbeat.nextTickAt - Date.now());
+	heartbeatTickTimer = setTimeout(() => {
+		heartbeatTickTimer = null;
+		onHeartbeatTick();
+	}, delay);
+	if (!SUBAGENT_TASK_ID) heartbeatTickTimer.unref?.();
+}
+
+function onHeartbeatTick(): void {
+	if (!receiverEnabled || !activeHeartbeat || !piApi) return;
+	const schedule = activeHeartbeat;
+	const now = Date.now();
+	const isHostIdle = currentCtx?.isIdle ? Boolean(currentCtx.isIdle()) : true;
+	const hasPending = followUpOutstanding
+		|| pendingEvents.length > 0
+		|| Boolean(currentCtx?.hasPendingMessages?.());
+	const ready = !hasPending && (inAgentEndHold || (!agentBusy && isHostIdle));
+	if (!ready) {
+		schedule.nextTickAt = now + schedule.intervalMs;
+		try { saveHeartbeatSchedule(schedule); } catch (error) { log(`heartbeat reschedule save failed: ${error}`); }
+		armHeartbeatTickTimer();
+		log(`heartbeat skipped (session active) target=${heartbeatTargetId()} itemKey=${schedule.itemKey}`);
+		return;
+	}
+	schedule.tickCount += 1;
+	schedule.lastTickAt = now;
+	schedule.nextTickAt = now + schedule.intervalMs;
+	const reachedMax = Boolean(schedule.maxTicks && schedule.tickCount >= schedule.maxTicks);
+	const body = formatHeartbeatTick(schedule, reachedMax);
+	if (reachedMax) {
+		clearHeartbeatTickTimer();
+		activeHeartbeat = null;
+		removeHeartbeatScheduleFile();
+		log(`heartbeat reached maxTicks=${schedule.maxTicks} target=${heartbeatTargetId()} itemKey=${schedule.itemKey}`);
+	} else {
+		try { saveHeartbeatSchedule(schedule); } catch (error) { log(`heartbeat state save failed: ${error}`); }
+	}
+	try {
+		if (inAgentEndHold || !isHostIdle) {
+			piApi.sendUserMessage(body, { deliverAs: "followUp" });
+			followUpOutstanding = true;
+			if (inAgentEndHold) releaseAgentEndHold();
+		} else {
+			piApi.sendUserMessage(body);
+		}
+		log(`heartbeat tick #${schedule.tickCount} dispatched target=${heartbeatTargetId()} itemKey=${schedule.itemKey}`);
+	} catch (error) {
+		log(`heartbeat tick injection failed: ${error}`);
+		if (!reachedMax) activeHeartbeat = schedule;
+		return;
+	}
+	if (!reachedMax && activeHeartbeat) armHeartbeatTickTimer();
+}
+
+function loadHeartbeatSchedule(): void {
+	clearHeartbeatTickTimer();
+	activeHeartbeat = null;
+	if (!receiverEnabled) return;
+	let saved: any;
+	try { saved = JSON.parse(fs.readFileSync(heartbeatPath(), "utf8")); }
+	catch (error: any) {
+		if (error?.code !== "ENOENT") removeHeartbeatScheduleFile();
+		return;
+	}
+	const expectedKind = SUBAGENT_TASK_ID ? "worker" : "main";
+	const expectedTarget = heartbeatTargetId();
+	const valid = saved?.version === 1
+		&& saved?.targetKind === expectedKind
+		&& saved?.targetId === expectedTarget
+		&& saved?.runId === currentRunId
+		&& saved?.nonce === currentNonce
+		&& typeof saved?.cwd === "string"
+		&& path.resolve(saved.cwd) === path.resolve(currentCtx?.cwd || "")
+		&& isSafeItemKey(saved?.itemKey)
+		&& typeof saved?.message === "string" && saved.message.length > 0
+		&& Number.isFinite(saved?.intervalMs) && saved.intervalMs >= MIN_HEARTBEAT_SECONDS * 1000
+		&& Number.isFinite(saved?.tickCount) && saved.tickCount >= 0
+		&& Number.isFinite(saved?.nextTickAt);
+	if (!valid || (saved.maxTicks !== undefined && (!Number.isInteger(saved.maxTicks) || saved.maxTicks < 1 || saved.tickCount >= saved.maxTicks))) {
+		removeHeartbeatScheduleFile();
+		return;
+	}
+	activeHeartbeat = saved as HeartbeatSchedule;
+	if (activeHeartbeat.nextTickAt <= Date.now()) {
+		activeHeartbeat.nextTickAt = Date.now() + activeHeartbeat.intervalMs;
+		try { saveHeartbeatSchedule(activeHeartbeat); } catch {}
+	}
+	armHeartbeatTickTimer();
+	log(`heartbeat restored target=${expectedTarget} itemKey=${activeHeartbeat.itemKey} intervalMs=${activeHeartbeat.intervalMs}`);
 }
 
 function mainIdentity(sessionId: string): { runId: string; nonce: string } {
@@ -917,6 +1087,104 @@ function cleanupStaleFiles(): void {
 
 export default function activate(pi: ExtensionAPI) {
 	piApi = pi;
+	pi.registerTool({
+		name: "notify_heartbeat",
+		label: "Schedule session heartbeat",
+		description: "Start, stop, or inspect an autonomous periodic self-heartbeat for the current session. When active, pi-agent-notify periodically wakes this session at a fixed interval to check task progress without foreground polling loops, continuing until stopped with action='stop'.",
+		promptSnippet: "Start, stop, or inspect a periodic self-heartbeat to wake this session at fixed intervals",
+		promptGuidelines: [
+			"Use notify_heartbeat (action='start') when the session should periodically wake itself up to check long-running task progress; finish the turn after starting it instead of polling with sleep, and call notify_heartbeat (action='stop') when monitoring is no longer needed.",
+		],
+		parameters: {
+			type: "object", additionalProperties: false,
+			required: ["action"],
+			properties: {
+				action: { type: "string", enum: ["start", "stop", "status"] },
+				intervalSeconds: { type: "number", minimum: MIN_HEARTBEAT_SECONDS, maximum: MAX_HEARTBEAT_SECONDS, default: DEFAULT_HEARTBEAT_SECONDS, description: "Heartbeat interval in seconds (default 1800 = 30 minutes, minimum 5)" },
+				message: { type: "string", minLength: 1, maxLength: 4000, description: "Reminder message delivered on each heartbeat tick" },
+				itemKey: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._:@+/-]{0,199}$", description: "Optional context itemKey for the heartbeat" },
+				maxTicks: { type: "integer", minimum: 1, maximum: 10000, description: "Optional maximum ticks before auto-stopping; omit to repeat until action='stop'" },
+			},
+		} as any,
+		async execute(_id, params: any, _signal, _update, ctx) {
+			const effectiveCtx = ctx || currentCtx;
+			const action = String(params?.action || "");
+			if (action === "status") {
+				return {
+					content: [{
+						type: "text",
+						text: activeHeartbeat
+							? `ACTIVE: ${activeHeartbeat.itemKey} every ${Math.round(activeHeartbeat.intervalMs / 1000)}s (ticks=${activeHeartbeat.tickCount}, nextAt=${new Date(activeHeartbeat.nextTickAt).toISOString()}).`
+							: "INACTIVE: no active heartbeat schedule for this session.",
+					}],
+					details: { active: Boolean(activeHeartbeat), ...(activeHeartbeat || {}) },
+				};
+			}
+			if (action === "stop") {
+				const stopped = stopHeartbeat("tool_stop");
+				return {
+					content: [{
+						type: "text",
+						text: stopped
+							? `STOPPED: heartbeat for ${stopped.itemKey} stopped after ${stopped.tickCount} tick(s).`
+							: "NO_ACTIVE_HEARTBEAT: no active heartbeat schedule to stop.",
+					}],
+					details: { active: false, stopped: Boolean(stopped), schedule: stopped },
+				};
+			}
+			if (action !== "start") throw new Error(`unsupported notify_heartbeat action: ${action}`);
+			if (!receiverEnabled || !currentRunId || !currentNonce) {
+				throw new Error("notify_heartbeat requires an initialized agent-notify receiver session");
+			}
+			const intervalSeconds = Number(params?.intervalSeconds ?? DEFAULT_HEARTBEAT_SECONDS);
+			if (!Number.isFinite(intervalSeconds) || intervalSeconds < MIN_HEARTBEAT_SECONDS || intervalSeconds > MAX_HEARTBEAT_SECONDS) {
+				throw new Error(`intervalSeconds must be between ${MIN_HEARTBEAT_SECONDS} and ${MAX_HEARTBEAT_SECONDS}`);
+			}
+			const maxTicksRaw = params?.maxTicks;
+			let maxTicks: number | undefined;
+			if (maxTicksRaw !== undefined && maxTicksRaw !== null) {
+				const parsedMax = Number(maxTicksRaw);
+				if (!Number.isInteger(parsedMax) || parsedMax < 1 || parsedMax > 10000) {
+					throw new Error("maxTicks must be an integer between 1 and 10000");
+				}
+				maxTicks = parsedMax;
+			}
+			const defaultItemKey = SUBAGENT_TASK_ID ? (activeWaitLease?.itemKey || `worker:${SUBAGENT_TASK_ID}`) : "heartbeat:main";
+			const itemKey = String(params?.itemKey || defaultItemKey);
+			if (!isSafeItemKey(itemKey)) throw new Error(`unsafe itemKey: ${itemKey}`);
+			const message = String(params?.message || "Heartbeat: inspect current task progress and decide whether to continue waiting or call notify_heartbeat(action=\"stop\").").trim().slice(0, 4000);
+			if (!message) throw new Error("heartbeat message must not be empty");
+			const now = Date.now();
+			const intervalMs = Math.max(20, Math.round(intervalSeconds * 1000));
+			const schedule: HeartbeatSchedule = {
+				version: 1,
+				scheduleId: randomUUID(),
+				targetKind: SUBAGENT_TASK_ID ? "worker" : "main",
+				targetId: heartbeatTargetId(),
+				runId: currentRunId,
+				nonce: currentNonce,
+				cwd: path.resolve(effectiveCtx?.cwd || currentCtx?.cwd || process.cwd()),
+				itemKey,
+				message,
+				intervalMs,
+				maxTicks,
+				tickCount: 0,
+				startedAt: now,
+				nextTickAt: now + intervalMs,
+			};
+			saveHeartbeatSchedule(schedule);
+			activeHeartbeat = schedule;
+			armHeartbeatTickTimer();
+			log(`heartbeat started target=${heartbeatTargetId()} itemKey=${itemKey} intervalMs=${intervalMs}${maxTicks ? ` maxTicks=${maxTicks}` : ""}`);
+			return {
+				content: [{
+					type: "text",
+					text: `HEARTBEAT_STARTED: ${itemKey} will wake this session every ${intervalSeconds}s (next at ${new Date(schedule.nextTickAt).toISOString()})${maxTicks ? `, max ${maxTicks} ticks` : ", until action='stop'"}. End this turn without foreground sleep/polling.`,
+				}],
+				details: { active: true, ...schedule },
+			};
+		},
+	});
 	if (!SUBAGENT_TASK_ID) {
 		pi.registerTool({
 			name: "notify_subagent",
@@ -1042,6 +1310,8 @@ export default function activate(pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		currentCtx = ctx;
 		receiverEnabled = false;
+		agentBusy = false;
+		inAgentEndHold = false;
 		inflight = new Map();
 		if (SUBAGENT_TASK_ID) {
 			currentSessionId = String(ctx.sessionManager?.getSessionId?.() || SUBAGENT_TASK_ID);
@@ -1080,7 +1350,7 @@ export default function activate(pi: ExtensionAPI) {
 			heartbeatTimer.unref?.();
 		}
 		receiverEnabled = true;
-		for (const dir of [inboxDir, OUTBOX_DIR, QUARANTINE_DIR, ...(!SUBAGENT_TASK_ID && pendingScopeDir ? [pendingScopeDir] : [])]) ensurePrivateDir(dir);
+		for (const dir of [inboxDir, OUTBOX_DIR, QUARANTINE_DIR, HEARTBEAT_DIR, ...(!SUBAGENT_TASK_ID && pendingScopeDir ? [pendingScopeDir] : [])]) ensurePrivateDir(dir);
 		if (SUBAGENT_TASK_ID) {
 			writeWorkerReceiverIdentity(ctx);
 			heartbeatTimer = setInterval(() => writeWorkerReceiverIdentity(ctx), MAIN_HEARTBEAT_MS);
@@ -1090,6 +1360,7 @@ export default function activate(pi: ExtensionAPI) {
 		try { loadInflight(); }
 		catch (error) { receiverEnabled = false; removeSessionRegistration(); removeWorkerReceiverIdentity(); if (heartbeatTimer) clearInterval(heartbeatTimer); await releaseMainController(); throw error; }
 		cleanupStaleFiles();
+		loadHeartbeatSchedule();
 		for (const dir of [inboxDir, OUTBOX_DIR, ...(!SUBAGENT_TASK_ID && pendingScopeDir ? [pendingScopeDir] : [])]) {
 			try {
 				const watcher = fs.watch(dir, () => scheduleFlush().catch((error) => log(`watch flush failed: ${error}`)));
@@ -1111,45 +1382,77 @@ export default function activate(pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_start", async () => {
+		agentBusy = true;
 		if (!followUpOutstanding) return;
 		followUpOutstanding = false;
 		if (pendingEvents.length) await scheduleFlush();
 	});
 
 	pi.on("agent_end", async (_event, ctx) => {
+		agentBusy = false;
+		if (receiverEnabled && activeHeartbeat) {
+			if (activeHeartbeat.nextTickAt <= Date.now()) {
+				activeHeartbeat.nextTickAt = Date.now() + activeHeartbeat.intervalMs;
+				try { saveHeartbeatSchedule(activeHeartbeat); } catch {}
+			}
+			armHeartbeatTickTimer();
+		}
 		if (!SUBAGENT_TASK_ID || !receiverEnabled) return;
 		collectFiles();
 		if (pendingEvents.length && !followUpOutstanding) await flushBatch();
 		let lease = readWaitLease(true);
 		if (!lease) lease = rearmReleasedLeaseIfProducerAlive();
 		activeWaitLease = lease;
-		if (!lease) return;
+		if (!lease && !activeHeartbeat) return;
 		if (followUpOutstanding && ctx.hasPendingMessages?.()) return;
 		followUpOutstanding = false;
-		const remaining = lease.expiresAt - Date.now();
+		if (!lease && activeHeartbeat) {
+			armHeartbeatTickTimer();
+			inAgentEndHold = true;
+			try {
+				await new Promise<void>((resolve) => {
+					waitLeaseResolve = resolve;
+				});
+			} finally {
+				inAgentEndHold = false;
+			}
+			return;
+		}
+		const activeLease = lease!;
+		const remaining = activeLease.expiresAt - Date.now();
 		if (remaining <= 0) { clearWaitLease("expired_before_hold"); return; }
-		await new Promise<void>((resolve) => {
-			waitLeaseResolve = resolve;
-			waitLeaseTimer = setTimeout(() => {
-				try {
-					pi.sendUserMessage(`[agent-notify] Wait lease expired for ${lease.itemKey}. Re-read authoritative state and ${lease.checkpointPath || "the checkpoint"}; decide whether to continue, re-arm, or report.`, { deliverAs: "followUp" });
-					followUpOutstanding = true;
-					clearWaitLease("lease_timeout_followup");
-				} catch (error) { log(`lease timeout injection failed: ${error}`); clearWaitLease("lease_timeout_failed"); }
-			}, remaining);
-		});
+		inAgentEndHold = true;
+		try {
+			await new Promise<void>((resolve) => {
+				waitLeaseResolve = resolve;
+				waitLeaseTimer = setTimeout(() => {
+					try {
+						pi.sendUserMessage(`[agent-notify] Wait lease expired for ${activeLease.itemKey}. Re-read authoritative state and ${activeLease.checkpointPath || "the checkpoint"}; decide whether to continue, re-arm, or report.`, { deliverAs: "followUp" });
+						followUpOutstanding = true;
+						clearWaitLease("lease_timeout_followup");
+					} catch (error) { log(`lease timeout injection failed: ${error}`); clearWaitLease("lease_timeout_failed"); }
+				}, remaining);
+			});
+		} finally {
+			inAgentEndHold = false;
+		}
 	});
 
 	pi.on("session_shutdown", async (event: any) => {
 		if (receiverEnabled) reconcileReceipts();
 		receiverEnabled = false;
+		agentBusy = false;
+		inAgentEndHold = false;
 		for (const watcher of watchers) try { watcher.close(); } catch {}
 		watchers = [];
+		clearHeartbeatTickTimer();
+		activeHeartbeat = null;
 		if (scanTimer) clearInterval(scanTimer);
 		if (batchTimer) clearTimeout(batchTimer);
 		if (heartbeatTimer) clearInterval(heartbeatTimer);
 		scanTimer = batchTimer = heartbeatTimer = null;
 		if (SUBAGENT_TASK_ID && (activeWaitLease || fs.existsSync(waitLeasePath()))) clearWaitLease("session_shutdown");
+		else releaseAgentEndHold();
 		removeSessionRegistration();
 		removeWorkerReceiverIdentity();
 		if (!SUBAGENT_TASK_ID && event?.reason !== "reload") {
