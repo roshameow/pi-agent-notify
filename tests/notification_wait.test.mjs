@@ -81,12 +81,23 @@ try {
   assert.doesNotMatch(sent[0].text, /Re-read the authoritative state\/checkpoint before acting/);
   assert.equal(fs.existsSync(leasePath), false);
 
+  // A failed/aborted turn (e.g. 502/timeout error awaiting Pi auto_retry) must
+  // NOT hold agent_end or auto-rearm a released wait lease, while preserving
+  // lastEventReleasedLease so the recovered normal turn still auto-rearms once.
+  await emit("agent_start");
+  let errorEnded = false;
+  const errorEndPromise = emit("agent_end", { type: "agent_end", messages: [{ role: "assistant", stopReason: "error", errorMessage: "Streaming response failed: [502]" }] }).then(() => { errorEnded = true; });
+  await new Promise(r => setTimeout(r, 40));
+  assert.equal(errorEnded, true, "error agent_end must resolve immediately without holding or auto-rearming");
+  await errorEndPromise;
+  assert.equal(fs.existsSync(leasePath), false, "error turn must not auto-rearm a released wait lease");
+
   // Preserve the mac-mini regression fix: if the event resumes a turn while
   // the original producer remains alive and the model does not explicitly
   // re-arm, agent_end auto-rearms once within the original expiry.
   await emit("agent_start");
   let autoEnded = false;
-  const autoEndPromise = emit("agent_end").then(() => { autoEnded = true; });
+  const autoEndPromise = emit("agent_end", { type: "agent_end", messages: [{ role: "assistant", stopReason: "stop" }] }).then(() => { autoEnded = true; });
   await new Promise(r => setTimeout(r, 80));
   assert.equal(autoEnded, false);
   assert.equal(fs.existsSync(leasePath), true, "released live-producer lease must auto-rearm once");
@@ -122,6 +133,27 @@ try {
   const rearm = await registeredTool.execute("rearm", { itemKey, reason: "expiry", wakeCondition: "fresh only", leaseSeconds: 60, producerPid: process.pid, producerMarkerPath: marker }, undefined, undefined, ctx);
   fs.writeFileSync(path.join(root, taskId, "evt-expired.json"), JSON.stringify(event(rearm.details, { eventId: "evt-expired", expiresAt: new Date(Date.now() - 1000).toISOString() })));
   await new Promise(r => setTimeout(r, 120)); assert.equal(sent.length, 3);
+
+  // Already-armed wait lease must NOT block agent_end on error, aborted, or willRetry turns,
+  // while keeping the lease intact on disk so a recovered normal turn still holds as expected.
+  for (const ev of [
+    { type: "agent_end", messages: [{ role: "assistant", stopReason: "error", errorMessage: "Request timed out" }] },
+    { type: "agent_end", willRetry: true, messages: [{ role: "assistant", stopReason: "stop" }] },
+    { type: "agent_end", messages: [{ role: "assistant", stopReason: "aborted" }] },
+  ]) {
+    let settled = false;
+    const p = emit("agent_end", ev).then(() => { settled = true; });
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(settled, true, `armed lease must not block agent_end for ${JSON.stringify(ev)}`);
+    await p;
+    assert.equal(fs.existsSync(leasePath), true, "armed lease must stay preserved across error/retry/abort turns");
+  }
+  let holdAfterRetrySettled = false;
+  const holdAfterRetry = emit("agent_end", { type: "agent_end", messages: [{ role: "assistant", stopReason: "stop" }] }).then(() => { holdAfterRetrySettled = true; });
+  await new Promise(r => setTimeout(r, 50));
+  assert.equal(holdAfterRetrySettled, false, "armed lease must still hold on normal stop after error/retry turns");
+
   await emit("session_shutdown", { reason: "test" });
+  await holdAfterRetry;
   console.log("notification wait tests passed");
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

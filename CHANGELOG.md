@@ -27,6 +27,9 @@ This section describes the current source changes, not a published release. No r
 
 ### Fixed / 修复
 
+- **Unblock `auto_retry` and compaction after worker `error`/`aborted` turns:** worker `agent_end` now skips wait-lease/heartbeat holding and released-lease auto-rearm when `willRetry === true` or the last assistant message has `stopReason === "error" | "aborted"`. Previously, an alive shared producer PID could auto-rearm a hours-long lease inside `agent_end` before Pi's post-run retry handler executed, stalling transient 502/timeout recovery until manual `subagent_reload`. Active lease and heartbeat state are preserved untouched for the recovered turn, and unrecoverable errors still exit cleanly through `session_shutdown`.
+  **修复 worker `error`/`aborted` 回合卡死阻塞 `auto_retry`：** worker 的 `agent_end` 在 `willRetry === true` 或最后一条助手消息 `stopReason` 为 `"error"` / `"aborted"` 时，不再进入 wait-lease / heartbeat 保活等待，也不会对已释放的 lease 自动重新武装。此前当共享 producer PID 仍存活时，`agent_end` 会在 Pi 的重试处理器执行前先挂起数小时阻塞等待，导致 502/超时后卡死直到手工 `subagent_reload`。跳过等待时会原样保留活动租约与心跳状态以便重试恢复后正常接续，不可恢复的错误也会顺畅走完 `session_shutdown` 退出。
+
 - Do not acknowledge an event merely because Pi accepted the queue or emitted `message_end`; the event may precede session persistence. Same-process scans/reloads do not repeatedly queue existing inflight events, and persisted receipts survive a crash before dedup/outbox acknowledgment.
   不再仅因 Pi 接受队列或发出 `message_end` 就确认事件，该事件可能早于 session 持久化。同进程扫描/reload 不重复排入已有 inflight；在 dedup/outbox 确认前崩溃后仍可利用持久 receipt 恢复。
 - Fail closed on unknown ownership modes, receiver PID/task/cwd/key-set/freshness mismatches, mismatched canonical main identities and wrong nonces. Reject excessively future-dated heartbeats; do not treat a live legacy main's stale registration as permission to open a second controller.

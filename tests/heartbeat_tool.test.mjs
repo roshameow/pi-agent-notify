@@ -216,10 +216,18 @@ async function waitUntil(predicate, label, timeout = 2500) {
     assert.equal(sent[0].options?.deliverAs, "followUp");
     assert.match(sent[0].text, /tick #1\/2/);
 
-    // Turn 2 consumes followUp and reaches agent_end again; holds until tick #2 fires & auto-stops
+    // Error/aborted turns must NOT hold agent_end while heartbeat is active,
+    // preserving activeHeartbeat so the recovered turn holds for tick #2.
+    await emit("agent_start");
+    await emit("agent_end", { type: "agent_end", messages: [{ role: "assistant", stopReason: "error", errorMessage: "Streaming response failed: [502]" }] });
+    assert.equal(sent.length, 1, "error turn must return from agent_end before tick #2 fires");
+    await emit("agent_end", { type: "agent_end", messages: [{ role: "assistant", stopReason: "aborted" }] });
+    assert.equal(sent.length, 1, "aborted turn must return from agent_end before tick #2 fires");
+
+    // Recovered normal turn reaches agent_end again; holds until tick #2 fires & auto-stops
     await emit("agent_start");
     let ended2 = false;
-    const end2 = emit("agent_end").then(() => { ended2 = true; });
+    const end2 = emit("agent_end", { type: "agent_end", messages: [{ role: "assistant", stopReason: "stop" }] }).then(() => { ended2 = true; });
     await new Promise((resolve) => setTimeout(resolve, 25));
     assert.equal(ended2, false, "worker agent_end must hold for tick #2");
     await waitUntil(() => ended2, "tick #2 releases worker hold and auto-stops");

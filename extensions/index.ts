@@ -295,6 +295,17 @@ function readWaitLease(requireLiveProducer = false): WaitLease | null {
 	}
 }
 
+function lastAssistantStopReason(event: any): string | undefined {
+	const messages = Array.isArray(event?.messages) ? event.messages : [];
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const message = messages[i];
+		if (message && message.role === "assistant" && typeof message.stopReason === "string") {
+			return message.stopReason;
+		}
+	}
+	return undefined;
+}
+
 function rearmReleasedLeaseIfProducerAlive(): WaitLease | null {
 	const previous = lastEventReleasedLease;
 	if (!previous || lastReleasedReason !== "matching_directed_event_delivered"
@@ -1388,7 +1399,7 @@ export default function activate(pi: ExtensionAPI) {
 		if (pendingEvents.length) await scheduleFlush();
 	});
 
-	pi.on("agent_end", async (_event, ctx) => {
+	pi.on("agent_end", async (event, ctx) => {
 		agentBusy = false;
 		if (receiverEnabled && activeHeartbeat) {
 			if (activeHeartbeat.nextTickAt <= Date.now()) {
@@ -1400,6 +1411,11 @@ export default function activate(pi: ExtensionAPI) {
 		if (!SUBAGENT_TASK_ID || !receiverEnabled) return;
 		collectFiles();
 		if (pendingEvents.length && !followUpOutstanding) await flushBatch();
+		const stopReason = lastAssistantStopReason(event);
+		if (event?.willRetry === true || stopReason === "error" || stopReason === "aborted") {
+			log(`agent_end skipped worker hold task=${SUBAGENT_TASK_ID} stopReason=${stopReason || "unknown"}${event?.willRetry === true ? " willRetry=true" : ""}`);
+			return;
+		}
 		let lease = readWaitLease(true);
 		if (!lease) lease = rearmReleasedLeaseIfProducerAlive();
 		activeWaitLease = lease;
