@@ -108,6 +108,7 @@ interface HeartbeatSchedule {
 	startedAt: number;
 	nextTickAt: number;
 	lastTickAt?: number;
+	awaitingActivity?: boolean;
 }
 
 let currentCtx: any = null;
@@ -406,17 +407,20 @@ function onHeartbeatTick(): void {
 	const hasPending = followUpOutstanding
 		|| pendingEvents.length > 0
 		|| Boolean(currentCtx?.hasPendingMessages?.());
-	const ready = !hasPending && (inAgentEndHold || (!agentBusy && isHostIdle));
+	const ready = !schedule.awaitingActivity && !hasPending && (inAgentEndHold || (!agentBusy && isHostIdle));
 	if (!ready) {
 		schedule.nextTickAt = now + schedule.intervalMs;
 		try { saveHeartbeatSchedule(schedule); } catch (error) { log(`heartbeat reschedule save failed: ${error}`); }
 		armHeartbeatTickTimer();
-		log(`heartbeat skipped (session active) target=${heartbeatTargetId()} itemKey=${schedule.itemKey}`);
+		log(`heartbeat skipped (${schedule.awaitingActivity ? "awaiting session activity" : "session active"}) target=${heartbeatTargetId()} itemKey=${schedule.itemKey}`);
 		return;
 	}
 	schedule.tickCount += 1;
 	schedule.lastTickAt = now;
 	schedule.nextTickAt = now + schedule.intervalMs;
+	// Persist before injection: idle/queue state alone cannot prove that a
+	// previous heartbeat triggered an agent run, even after a reload.
+	schedule.awaitingActivity = true;
 	const reachedMax = Boolean(schedule.maxTicks && schedule.tickCount >= schedule.maxTicks);
 	const body = formatHeartbeatTick(schedule, reachedMax);
 	if (reachedMax) {
@@ -467,7 +471,8 @@ function loadHeartbeatSchedule(): void {
 		&& typeof saved?.message === "string" && saved.message.length > 0
 		&& Number.isFinite(saved?.intervalMs) && saved.intervalMs >= MIN_HEARTBEAT_SECONDS * 1000
 		&& Number.isFinite(saved?.tickCount) && saved.tickCount >= 0
-		&& Number.isFinite(saved?.nextTickAt);
+		&& Number.isFinite(saved?.nextTickAt)
+		&& (saved.awaitingActivity === undefined || typeof saved.awaitingActivity === "boolean");
 	if (!valid || (saved.maxTicks !== undefined && (!Number.isInteger(saved.maxTicks) || saved.maxTicks < 1 || saved.tickCount >= saved.maxTicks))) {
 		removeHeartbeatScheduleFile();
 		return;
@@ -1125,7 +1130,7 @@ export default function activate(pi: ExtensionAPI) {
 					content: [{
 						type: "text",
 						text: activeHeartbeat
-							? `ACTIVE: ${activeHeartbeat.itemKey} every ${Math.round(activeHeartbeat.intervalMs / 1000)}s (ticks=${activeHeartbeat.tickCount}, nextAt=${new Date(activeHeartbeat.nextTickAt).toISOString()}).`
+							? `ACTIVE: ${activeHeartbeat.itemKey} every ${Math.round(activeHeartbeat.intervalMs / 1000)}s (ticks=${activeHeartbeat.tickCount}, nextAt=${new Date(activeHeartbeat.nextTickAt).toISOString()}${activeHeartbeat.awaitingActivity ? ", awaiting session activity" : ""}).`
 							: "INACTIVE: no active heartbeat schedule for this session.",
 					}],
 					details: { active: Boolean(activeHeartbeat), ...(activeHeartbeat || {}) },
@@ -1180,6 +1185,7 @@ export default function activate(pi: ExtensionAPI) {
 				intervalMs,
 				maxTicks,
 				tickCount: 0,
+				awaitingActivity: false,
 				startedAt: now,
 				nextTickAt: now + intervalMs,
 			};
@@ -1394,6 +1400,11 @@ export default function activate(pi: ExtensionAPI) {
 
 	pi.on("agent_start", async () => {
 		agentBusy = true;
+		// A run starting is sufficient acknowledgement; no model reply required.
+		if (receiverEnabled && activeHeartbeat?.awaitingActivity) {
+			activeHeartbeat.awaitingActivity = false;
+			try { saveHeartbeatSchedule(activeHeartbeat); } catch (error) { log(`heartbeat activity save failed: ${error}`); }
+		}
 		if (!followUpOutstanding) return;
 		followUpOutstanding = false;
 		if (pendingEvents.length) await scheduleFlush();

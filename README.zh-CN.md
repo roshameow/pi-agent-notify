@@ -88,6 +88,7 @@ pi install git:github.com/roshameow/pi-subagent-durable
 - `intervalSeconds`：心跳间隔（秒，默认 `1800` 即 30 分钟，最小 `5` 秒、最大 `86400` 秒）。
 - `itemKey` / `message`：可选上下文标识与每次唤醒注入的用户消息内容。
 - **有活动时不发送**：到达心跳点时，若会话正在运行 turn、非 idle、或已有待处理的 follow-up / pending 消息 / 待刷新的外部事件，则跳过本次发送并继续按固定间隔排期下一次，不会触发消息堆积（中间有活动也不会额外重置周期）。
+- **会话无反应时不堆积**：心跳发送后，若会话尚未启动新一轮 agent run（`agent_start`），则跳过后续心跳，不要求模型成功回复。跳过的心跳不会补发，也不计入 `maxTicks`；等待标记跨重载/重启保留，可通过 `status` 的 `awaitingActivity` 查看。
 - **跨重载/重启持久化**：调度状态原子持久化在 `<state>/heartbeats/`，`/reload` 或同一 canonical 会话恢复后自动接续；worker 在存在活动心跳时也会在 `agent_end` 自动保活等待下次心跳。
 
 ## Sender CLI

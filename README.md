@@ -88,6 +88,7 @@ Both main sessions and subagent workers register `notify_heartbeat` so a session
 - `intervalSeconds`: Interval in seconds (default `1800` = 30 minutes, minimum `5`, maximum `86400`).
 - `itemKey` / `message`: Optional context tag and reminder text injected on each heartbeat tick.
 - **Activity skip**: If a tick fires while the session has active work (running a turn, non-idle, pending host messages, unconsumed follow-up, or queued external events), the notification is simply not sent and the fixed schedule advances to the next interval without resetting on intermediate turns.
+- **No heartbeat pileup while unresponsive**: After dispatching a heartbeat, skip subsequent ticks until the session starts another agent run (`agent_start`). A successful model reply is not required. Skipped intervals are not replayed or counted toward `maxTicks`; the waiting flag survives reload/restart and appears as `awaitingActivity` in `status`.
 - **Persistence across reload/restart**: Schedules are atomically persisted under `<state>/heartbeats/` and automatically restored after `/reload` or canonical session resume; workers with an active heartbeat also hold `agent_end` open between ticks.
 
 ## Sender CLI

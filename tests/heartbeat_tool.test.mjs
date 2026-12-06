@@ -93,40 +93,59 @@ async function waitUntil(predicate, label, timeout = 2500) {
     const hbFiles = fs.readdirSync(path.join(state, "heartbeats")).filter((n) => n.endsWith(".json"));
     assert.equal(hbFiles.length, 1, "heartbeat schedule must persist to disk");
 
+    // Busy suppression must work even before the first heartbeat is outstanding.
+    idle = false;
+    await emit("agent_start");
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    assert.equal(sent.length, 0, "busy session must suppress heartbeat pileup");
+    idle = true;
+    await emit("agent_end");
+
     await waitUntil(() => sent.length >= 1, "first main heartbeat tick");
     assert.match(sent[0].text, /^\[agent-notify\]\n⏱️ \[self-heartbeat\] \[mission:heartbeat-main\] \[tick #1 \| every /);
     assert.match(sent[0].text, /Check main progress$/);
     assert.equal(sent[0].options, undefined, "idle main tick dispatches user message directly");
 
-    // Busy suppression: no pileup while running a turn.
-    idle = false;
-    await emit("agent_start");
-    const beforeBusy = sent.length;
-    await new Promise((resolve) => setTimeout(resolve, 180));
-    assert.equal(sent.length, beforeBusy, "busy session must suppress heartbeat pileup");
-    idle = true;
-    await emit("agent_end");
+    const status = () => hbTool.execute("st", { action: "status" }, undefined, undefined, ctx);
 
-    await waitUntil(() => sent.length >= beforeBusy + 1, "resumed tick after turn completes");
+    // The host can report idle with an empty queue even when the injected message never triggered a run.
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    assert.equal(sent.length, 1, "unconsumed heartbeat must not accumulate even when host is idle");
+    assert.equal((await status()).details.awaitingActivity, true);
+    assert.equal((await status()).details.tickCount, 1, "skipped intervals do not count as ticks");
 
-    // Pending host messages also count as session activity -> skip without sending.
-    hasPendingMessages = true;
-    const beforePending = sent.length;
-    await new Promise((resolve) => setTimeout(resolve, 160));
-    assert.equal(sent.length, beforePending, "session with pending messages must not emit heartbeat");
-    hasPendingMessages = false;
-
-    // Warm reload preserves persisted heartbeat schedule.
+    // Warm reload preserves the outstanding-activity gate, not just the timer.
     await emit("session_shutdown", { reason: "reload" });
-    assert.equal(fs.readdirSync(path.join(state, "heartbeats")).length, 1, "reload keeps persisted heartbeat");
+    const persisted = JSON.parse(fs.readFileSync(path.join(state, "heartbeats", hbFiles[0]), "utf8"));
+    assert.equal(persisted.awaitingActivity, true);
     await emit("session_start", { reason: "reload" });
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    assert.equal(sent.length, 1, "reload must not bypass outstanding-activity gate");
 
-    const countBeforeReloadWait = sent.length;
-    await waitUntil(() => sent.length >= countBeforeReloadWait + 1, "tick resumed after reload");
+    // Starting a run unlocks the schedule, even if the model never replies.
+    await emit("agent_start");
+    assert.equal((await status()).details.awaitingActivity, false);
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    assert.equal(sent.length, 1, "running session must still suppress ticks");
+    // Host pending messages still block ticks after an unsuccessful run ends.
+    hasPendingMessages = true;
+    await emit("agent_end", { messages: [{ role: "assistant", stopReason: "error" }] });
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    assert.equal(sent.length, 1, "session with pending messages must not emit heartbeat");
+    hasPendingMessages = false;
+    await waitUntil(() => sent.length === 2, "next tick after session activity");
+    assert.match(sent[1].text, /tick #2 \|/);
 
-    const activeStatus = await hbTool.execute("st-1", { action: "status" }, undefined, undefined, ctx);
+    // Acknowledged schedules also resume normally across reload.
+    await emit("agent_start");
+    await emit("agent_end");
+    await emit("session_shutdown", { reason: "reload" });
+    await emit("session_start", { reason: "reload" });
+    await waitUntil(() => sent.length === 3, "tick resumed after acknowledged reload");
+
+    const activeStatus = await status();
     assert.equal(activeStatus.details.active, true);
-    assert.ok(activeStatus.details.tickCount >= 3);
+    assert.equal(activeStatus.details.tickCount, 3);
 
     const stopRes = await hbTool.execute("stop-1", { action: "stop" }, undefined, undefined, ctx);
     assert.equal(stopRes.details.active, false);
@@ -138,7 +157,7 @@ async function waitUntil(predicate, label, timeout = 2500) {
     assert.equal(sent.length, afterStop, "no ticks after explicit stop");
 
     await emit("session_shutdown", { reason: "quit" });
-    console.log("PASS main session heartbeat start/busy-skip/reload/stop");
+    console.log("PASS main session heartbeat start/busy-skip/activity-gate/reload/stop");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -197,7 +216,7 @@ async function waitUntil(predicate, label, timeout = 2500) {
     await emit("agent_start");
     const started = await hbTool.execute("w-start", {
       action: "start",
-      intervalSeconds: 0.06,
+      intervalSeconds: 0.2,
       maxTicks: 2,
       message: "Check worker sub-task",
     }, undefined, undefined, ctx);
@@ -216,6 +235,9 @@ async function waitUntil(predicate, label, timeout = 2500) {
     assert.equal(sent[0].options?.deliverAs, "followUp");
     assert.match(sent[0].text, /tick #1\/2/);
 
+    const statusAfterTick = await hbTool.execute("w-st-tick", { action: "status" }, undefined, undefined, ctx);
+    assert.equal(statusAfterTick.details.awaitingActivity, true, "worker waits for another run after dispatch");
+
     // Error/aborted turns must NOT hold agent_end while heartbeat is active,
     // preserving activeHeartbeat so the recovered turn holds for tick #2.
     await emit("agent_start");
@@ -223,6 +245,8 @@ async function waitUntil(predicate, label, timeout = 2500) {
     assert.equal(sent.length, 1, "error turn must return from agent_end before tick #2 fires");
     await emit("agent_end", { type: "agent_end", messages: [{ role: "assistant", stopReason: "aborted" }] });
     assert.equal(sent.length, 1, "aborted turn must return from agent_end before tick #2 fires");
+    const statusAfterError = await hbTool.execute("w-st-error", { action: "status" }, undefined, undefined, ctx);
+    assert.equal(statusAfterError.details.awaitingActivity, false, "worker run start acknowledges heartbeat even if model fails");
 
     // Recovered normal turn reaches agent_end again; holds until tick #2 fires & auto-stops
     await emit("agent_start");
