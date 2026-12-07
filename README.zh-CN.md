@@ -12,6 +12,7 @@
 - 按 `targetKind + targetId + runId + nonce` 精确路由；同一 cwd 下多个主会话时拒绝歧义路由。
 - `notify_subagent` 向存活 durable worker 追加指令，无需重启。已武装的 watcher 交接还需要 `arm_notification_wait` 和存活 producer 的 marker。
 - `notify_heartbeat` 支持主会话和 worker 自主启动周期性自唤醒心跳（默认 30 分钟 / 1800 秒，会话有活动时不发送，调度原子持久化在 `<state>/heartbeats/`）。
+- Worker 终态事件会退役已消费的 wait，不再隐式恢复；非终态的一次性 auto-rearm 绑定精确 OS 进程实例摘要，PID 复用不能冒充原 producer。
 - Receiver-owned worker 注册在完成准备的父进程退出后仍有效，无需重启 worker；仍严格校验 task/PID/cwd/key 集合及新鲜度。
 - 持久化主会话运行身份与 POSIX 排他 controller guardian，支持同一 canonical session 的离线事件恢复。
 - 使用持久化 inflight journal 与 **会话磁盘 receipt ACK** 决定确认和重放，而非把 sender 发布或队列接收当作确认。
@@ -175,7 +176,7 @@ itemKey: ci:run-42
 4. 调用 `arm_notification_wait`，传入 `itemKey`、`reason`、精确的 `wakeCondition`、`producerPid`、`producerMarkerPath`、有界 `leaseSeconds` 和可选 `checkpointPath`。Marker/checkpoint 路径必须位于 worker cwd 内；推荐使用仓库相对路径。扩展记录 `wakeCondition`，不会代替你查询外部系统。
 5. 结束当前 turn。不要用 sleep/polling 阻塞前台工具。Lease 会在 `agent_end` 保持该进程存活。
 6. Watcher 使用 `--require-lease` 发送。匹配 task/item/runId/nonce 的事件消耗 lease，并恢复 **同一个会话**。恢复后可直接采用完整且未过期的结果 payload；信号、部分/过期结果或存在歧义时，须回查权威状态。
-7. 通常应明确武装下一次 wait。作为有界安全网，若原 producer 仍存活、turn 结束时没有重新武装，扩展会 **仅一次** 恢复同一个已释放 lease，且不超过原有效期。Producer 已死则不恢复。仅有 terminal 提示不会关闭这个安全网：确认权威终态后，应完成/停止 producer。
+7. 通常应明确武装下一次 wait。处理**非终态**事件后，扩展仅在精确原 OS 进程实例仍匹配时，才会作为有界安全网 **仅一次** 恢复同一个已释放 lease，且不超过原有效期；仅有 PID 数字存活不足以恢复，PID 复用不能复活陈旧 producer。终态事件不会自动重挂已消费 lease；权威复核后若仍有未决动作，必须显式启动/确认 producer 并重新 arm。
 
 Lease 路径：`${PI_AGENT_NOTIFY_DIR:-/tmp/pi-agent-notify}/<taskId>/.notification-wait-lease`。时长为 **30 秒–24 小时**，默认 **6 小时**。Producer 缺失/死亡、marker/item 不匹配、cwd 越界、所有权/receiver heartbeat 陈旧或 nonce 错误都会导致拒绝。Lease 到期会排入 follow-up，要求 worker 重查状态/checkpoint。
 
@@ -348,7 +349,7 @@ git diff --check
 
 GitHub Actions CI（`.github/workflows/ci.yml`）配置为在 push 到 `main` 和 pull request 时，于 `ubuntu-latest` 上使用 Node.js **22**、Python **3.12** 执行 `npm ci` 和同一套 `npm test`。这描述的是已配置的 CI 覆盖，不是更广泛的 runtime 兼容矩阵，也不是完成 live upgrade 的证据。
 
-测试覆盖通用 item key、v1 worker/main 摄取及 legacy pending 路由、忙碌 worker identity fallback、陈旧 lease 清理、所有权/路径拒绝、精确 nonce 路由、一次 auto-rearm（包括 green 唤醒）、重放/过期拒绝、steering 工具默认值、bookkeeping dotfile 排除、sender 幂等和并发序号分配。
+测试覆盖通用 item key、v1 worker/main 摄取及 legacy pending 路由、忙碌 worker identity fallback、陈旧 lease 清理、所有权/路径拒绝、精确 nonce 路由、终态不重挂、绑定进程实例的非终态一次 auto-rearm（包括 green 唤醒）、重放/过期拒绝、steering 工具默认值、bookkeeping dotfile 排除、sender 幂等和并发序号分配。
 
 真实 OS 子进程搭配可控 Pi API/JSONL fixture，验证 main SIGKILL/cold restart、离线精确 sender/TTL、同 session controller 排他及 shutdown 请求、首次 reload 身份保留、扫描/同进程 reload 不重复入队、持久 receipt 前后崩溃、错误 nonce 隔离、父进程退出后的 receiver-owned 投递与 fork 隔离。Sender 测试还拒绝 receiver PID/task/cwd/key 集合/新鲜度不匹配及未知 ownership mode。
 

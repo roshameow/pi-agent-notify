@@ -27,6 +27,9 @@ This section describes the current source changes, not a published release. No r
 
 ### Fixed / 修复
 
+- **Let completed workers settle after terminal notifications:** terminal worker events now permanently consume their wait lease instead of entering one-time auto-rearm at the final `agent_end`. Non-terminal auto-rearm remains available, but is bound to a SHA-256 digest of the producer's OS start identity and command, so a reused PID cannot impersonate an exited watcher. Previously, a one-shot watcher could publish complete terminal results and exit, then PID reuse made `process.kill(pid, 0)` look live; the old multi-hour lease was restored, preventing `agent_settled`, `session_shutdown`, MCP cleanup and worker exit.
+  **修复终态通知后 worker 无法正常退出：** worker 终态事件现在会永久消费 wait lease，不再在最终 `agent_end` 进入一次性 auto-rearm。非终态 auto-rearm 仍保留，但绑定 producer 的 OS 启动身份与命令 SHA-256 摘要，PID 复用不能冒充已退出 watcher。此前一次性 watcher 发布完整终态结果并退出后，复用的 PID 会被 `process.kill(pid, 0)` 误判为存活，旧的数小时 lease 被重新写回，导致 `agent_settled`、`session_shutdown`、MCP 清理与 worker 退出全部被阻塞。
+
 - Prevent heartbeat pileup when the session remains unresponsive after injection, even if the host reports idle and no pending messages. Wait for the next `agent_start` (not a successful model reply), persisting the activity gate across reloads.
   修复会话在注入心跳后无反应仍重复发送的问题：即使 host 显示空闲且无待处理消息，也等待下一次 `agent_start`（无需模型成功回复），等待状态跨重载持久化。
 

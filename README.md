@@ -12,6 +12,7 @@ Complete, unexpired result payloads in notifications may be used directly. **Sig
 - Exact routing by `targetKind + targetId + runId + nonce`; ambiguous same-cwd main sessions are rejected.
 - `notify_subagent` steers live durable workers without restarting them. An armed watcher handoff additionally uses `arm_notification_wait` and a live producer marker.
 - `notify_heartbeat` lets main sessions and workers autonomously schedule periodic self-wakeups (default 30 minutes / 1800s, skipped whenever the session has active work/pending messages, persisted atomically under `<state>/heartbeats/`).
+- Terminal worker events retire the consumed wait instead of implicitly restoring it; non-terminal one-time auto-rearm is bound to an exact OS process-incarnation digest so PID reuse cannot impersonate the original producer.
 - Receiver-owned worker registrations survive a prepared parent exit without restarting workers; exact task/PID/cwd/key-set/freshness checks remain mandatory.
 - Persistent main run identity and a POSIX exclusive controller guardian allow recovery of offline events for the same canonical session.
 - Durable inflight journals and **session-disk receipt ACKs**, rather than sender/queue acceptance, govern delivery acknowledgment and replay.
@@ -175,7 +176,7 @@ Then:
 4. Call `arm_notification_wait` with `itemKey`, `reason`, a precise `wakeCondition`, `producerPid`, `producerMarkerPath`, bounded `leaseSeconds`, and optional `checkpointPath`. Marker/checkpoint paths must stay under worker cwd; repository-relative paths are recommended. The extension records `wakeCondition` but does not query the external system for you.
 5. Finish the current turn. Do not block a foreground tool with sleep/polling. The lease holds this process at `agent_end`.
 6. The watcher sends with `--require-lease`. A matching task/item/runId/nonce event consumes the lease and resumes the **same session**. On resume, use complete, unexpired result payloads directly; re-query authoritative state for signals, partial/expired results or ambiguity.
-7. Normally explicitly arm the next wait. As a bounded safety net, if the original producer is still alive and the turn ends without re-arming, the extension restores that same released lease **once**, never beyond its original expiry. Dead-producer waits are not restored. A terminal hint alone does not suppress this safety net: complete/stop the producer after confirming authoritative terminal state.
+7. Normally explicitly arm the next wait. After a **non-terminal** event, a bounded safety net restores the same released lease **once** only when the exact original OS process incarnation still matches, never beyond the original expiry. PID existence alone is insufficient, so PID reuse cannot revive a stale producer. A terminal event never auto-rearms the consumed lease; after authoritative review, explicitly arm a new watcher/lease only if unresolved work remains.
 
 Lease location: `${PI_AGENT_NOTIFY_DIR:-/tmp/pi-agent-notify}/<taskId>/.notification-wait-lease`. Duration is **30 seconds–24 hours**, default **6 hours**. Missing/dead producer, marker/item mismatch, cwd escape, stale ownership/receiver heartbeat or wrong nonce causes refusal. Expiry queues a follow-up asking the worker to re-check state/checkpoint.
 
@@ -348,7 +349,7 @@ git diff --check
 
 GitHub Actions CI (`.github/workflows/ci.yml`) is configured to run `npm ci` and this same `npm test` suite on `ubuntu-latest` with Node.js **22** and Python **3.12**, for pushes to `main` and pull requests. This is the configured CI coverage, not a broader runtime compatibility matrix or evidence of a completed live upgrade.
 
-Tests cover generic item keys, v1 worker/main ingestion and legacy pending routing, busy-worker identity fallback, stale lease cleanup, ownership/path refusal, exact nonce routing, one-time auto-rearm (including green wakes), replay/expiry rejection, steering-tool defaults, bookkeeping dotfile exclusion, sender idempotence and concurrent sequence allocation.
+Tests cover generic item keys, v1 worker/main ingestion and legacy pending routing, busy-worker identity fallback, stale lease cleanup, ownership/path refusal, exact nonce routing, terminal no-rearm, process-incarnation-bound non-terminal one-time auto-rearm (including green wakes), replay/expiry rejection, steering-tool defaults, bookkeeping dotfile exclusion, sender idempotence and concurrent sequence allocation.
 
 Real OS subprocess tests with a controllable Pi API/JSONL fixture exercise main SIGKILL/cold restart, offline exact sender/TTL, same-session controller contention and shutdown request, first-reload identity preservation, no per-scan/same-process-reload duplicate queueing, crashes before/after persisted receipts, wrong-nonce quarantine, receiver-owned delivery after parent exit and fork isolation. Sender tests also refuse receiver PID/task/cwd/key-set/freshness mismatches and unknown ownership modes.
 

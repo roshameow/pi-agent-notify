@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const INBOX_ROOT = path.resolve(process.env.PI_AGENT_NOTIFY_DIR || "/tmp/pi-agent-notify");
@@ -79,6 +79,7 @@ interface WaitLease {
 	checkpointPath?: string;
 	producerPid: number;
 	producerMarkerPath: string;
+	producerIdentitySha256?: string;
 	cwd: string;
 	pid: number;
 	armedAt: number;
@@ -133,6 +134,7 @@ let inAgentEndHold = false;
 let activeWaitLease: WaitLease | null = null;
 let lastEventReleasedLease: WaitLease | null = null;
 let lastEventReleasedAutoRearmed = false;
+let lastEventReleasedTerminal = false;
 let lastReleasedReason = "";
 let waitLeaseResolve: (() => void) | null = null;
 let waitLeaseTimer: ReturnType<typeof setTimeout> | null = null;
@@ -206,6 +208,30 @@ function parseTime(value: unknown): number {
 
 function hash(value: string): string {
 	return createHash("sha256").update(value).digest("hex");
+}
+
+/**
+ * Bind a wait lease to one OS process incarnation, not merely a reusable PID.
+ * Persist only a digest: command arguments may contain private data.
+ */
+export function producerIdentitySha256(pid: unknown): string | null {
+	const value = Number(pid);
+	if (!Number.isInteger(value) || value < 2) return null;
+	try {
+		const result = spawnSync("ps", ["-ww", "-p", String(value), "-o", "pid=", "-o", "lstart=", "-o", "command="], {
+			encoding: "utf8", timeout: 1000, maxBuffer: 64 * 1024,
+		});
+		if (result.status !== 0 || result.error || typeof result.stdout !== "string") return null;
+		const identity = result.stdout.trimEnd();
+		if (!new RegExp(`^\\s*${value}\\s+`).test(identity)) return null;
+		return hash(identity);
+	} catch { return null; }
+}
+
+function producerIdentityMatchesLease(value: any): boolean {
+	const expected = value?.producerIdentitySha256;
+	return typeof expected === "string" && /^[0-9a-f]{64}$/.test(expected)
+		&& producerIdentitySha256(value.producerPid) === expected;
 }
 
 function scopeKey(value: string): string {
@@ -284,7 +310,12 @@ function readWaitLease(requireLiveProducer = false): WaitLease | null {
 			&& typeof value?.nonce === "string" && value.nonce.length >= 16
 			&& Number.isFinite(value?.expiresAt) && value.expiresAt > Date.now()
 			&& path.resolve(value?.cwd || "") === path.resolve(currentCtx?.cwd || value?.cwd || "");
-		const producerValid = markerMatchesLease(value) && (!requireLiveProducer || pidAlive(value.producerPid));
+		// Old leases remain readable across a reload, but only newly bound leases
+		// may use process-incarnation identity for liveness-sensitive operations.
+		const producerLive = value?.producerIdentitySha256
+			? producerIdentityMatchesLease(value)
+			: pidAlive(value.producerPid);
+		const producerValid = markerMatchesLease(value) && (!requireLiveProducer || producerLive);
 		if (!valid || !producerValid) {
 			removeWaitLeaseFile();
 			return null;
@@ -310,8 +341,10 @@ function lastAssistantStopReason(event: any): string | undefined {
 function rearmReleasedLeaseIfProducerAlive(): WaitLease | null {
 	const previous = lastEventReleasedLease;
 	if (!previous || lastReleasedReason !== "matching_directed_event_delivered"
-		|| lastEventReleasedAutoRearmed || previous.expiresAt <= Date.now()) return null;
-	if (!markerMatchesLease(previous) || !pidAlive(previous.producerPid)) return null;
+		|| lastEventReleasedTerminal || lastEventReleasedAutoRearmed || previous.expiresAt <= Date.now()) return null;
+	// process.kill(pid, 0) alone is vulnerable to PID reuse after a one-shot
+	// watcher exits. Auto-rearm requires the same OS process incarnation.
+	if (!markerMatchesLease(previous) || !producerIdentityMatchesLease(previous)) return null;
 	try {
 		atomicWriteJson(waitLeasePath(), previous);
 		lastEventReleasedAutoRearmed = true;
@@ -330,7 +363,7 @@ function releaseAgentEndHold(): void {
 	if (resolve) resolve();
 }
 
-function clearWaitLease(reason: string): void {
+function clearWaitLease(reason: string, options: { terminal?: boolean } = {}): void {
 	if (waitLeaseTimer) clearTimeout(waitLeaseTimer);
 	waitLeaseTimer = null;
 	lastReleasedReason = reason;
@@ -338,6 +371,7 @@ function clearWaitLease(reason: string): void {
 		const sameAutoRearmedLease = lastEventReleasedAutoRearmed
 			&& lastEventReleasedLease?.leaseId === activeWaitLease.leaseId;
 		lastEventReleasedLease = activeWaitLease;
+		lastEventReleasedTerminal = options.terminal === true;
 		if (!sameAutoRearmedLease) lastEventReleasedAutoRearmed = false;
 	}
 	removeWaitLeaseFile();
@@ -1058,7 +1092,12 @@ async function flushBatch(): Promise<void> {
 		}
 		// Releasing an agent_end hold permits the queued user message to run.
 		// This is NOT a delivery ACK: outbox/journal remain until session persistence.
-		if (SUBAGENT_TASK_ID) clearWaitLease("matching_directed_event_delivered");
+		// A terminal event ends implicit waiting. If authoritative review still
+		// finds unresolved work, the resumed worker must explicitly arm a new wait.
+		if (SUBAGENT_TASK_ID) clearWaitLease("matching_directed_event_delivered", {
+			terminal: actionable.some((event) => event.targetKind === "worker"
+				&& event.targetId === SUBAGENT_TASK_ID && event.terminal === true),
+		});
 		if (actionable.some((event) => event.level === "red") && currentCtx?.hasUI) currentCtx.ui.notify("🔴 External event needs attention", "error");
 	} catch (error) {
 		for (const event of actionable) { inflight.delete(event.eventId); enqueueEvent(event); }
@@ -1304,13 +1343,16 @@ export default function activate(pi: ExtensionAPI) {
 				const markerItem = String(marker?.itemKey ?? marker?.itemId ?? marker?.item ?? "");
 				const markerTarget = String(marker?.notifyTo ?? marker?.to ?? "");
 				if (Number(marker?.pid) !== producerPid || markerItem !== itemKey || markerTarget !== SUBAGENT_TASK_ID) return refused("producer marker PID/itemKey/target mismatch", { itemKey });
+				const producerIdentity = producerIdentitySha256(producerPid);
+				if (!producerIdentity) return refused("producer process identity is unavailable", { itemKey });
 				const now = Date.now();
 				const lease: WaitLease = {
 					version: 2, leaseId: randomUUID(), taskId: SUBAGENT_TASK_ID, itemKey,
 					itemId: /^\d{6}$/.test(itemKey) ? itemKey : undefined,
 					runId: currentRunId, nonce: currentNonce,
 					reason: String(params.reason), wakeCondition: String(params.wakeCondition), checkpointPath: checkpointPath || undefined,
-					producerPid, producerMarkerPath, cwd: path.resolve(ctx.cwd), pid: process.pid,
+					producerPid, producerMarkerPath, producerIdentitySha256: producerIdentity,
+					cwd: path.resolve(ctx.cwd), pid: process.pid,
 					armedAt: now, expiresAt: now + leaseSeconds * 1000,
 				};
 				atomicWriteJson(waitLeasePath(), lease);

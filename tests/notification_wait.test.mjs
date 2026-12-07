@@ -29,7 +29,7 @@ process.env.PI_SUBAGENT_TASK_ID = taskId;
 process.env.PI_AGENT_NOTIFY_SCAN_MS = "30";
 process.env.PI_AGENT_NOTIFY_BATCH_MS = "5";
 
-const { default: activate } = await import(`${pathToFileURL(bundle).href}?test=${Date.now()}`);
+const { default: activate, producerIdentitySha256 } = await import(`${pathToFileURL(bundle).href}?test=${Date.now()}`);
 const handlers = new Map(); let registeredTool; const sent = [];
 const pi = { on(name, fn) { if (!handlers.has(name)) handlers.set(name, []); handlers.get(name).push(fn); }, registerTool(tool) { registeredTool = tool; }, sendUserMessage(text, options) { sent.push({ text, options }); }, appendEntry() {} };
 let pendingMessages = false;
@@ -51,6 +51,8 @@ try {
 
   const arm = await registeredTool.execute("arm", { itemKey, reason: "wait for terminal", wakeCondition: "terminal/stalled", leaseSeconds: 60, checkpointPath: "checkpoint.json", producerPid: process.pid, producerMarkerPath: marker }, undefined, undefined, ctx);
   assert.equal(arm.details.armed, true);
+  assert.match(arm.details.producerIdentitySha256, /^[0-9a-f]{64}$/);
+  assert.equal(arm.details.producerIdentitySha256, producerIdentitySha256(process.pid));
   const duplicateArm = await registeredTool.execute("arm2", { itemKey, reason: "same", wakeCondition: "same", leaseSeconds: 60, producerPid: process.pid, producerMarkerPath: marker }, undefined, undefined, ctx);
   assert.equal(duplicateArm.details.alreadyArmed, true);
 
@@ -81,9 +83,19 @@ try {
   assert.doesNotMatch(sent[0].text, /Re-read the authoritative state\/checkpoint before acting/);
   assert.equal(fs.existsSync(leasePath), false);
 
+  // A completed terminal wake ends implicit waiting. A normal final response
+  // must settle instead of restoring the consumed lease merely because its PID
+  // number is still visible or has been reused.
+  await emit("agent_start");
+  let terminalEnded = false;
+  const terminalEndPromise = emit("agent_end", { type: "agent_end", messages: [{ role: "assistant", stopReason: "stop" }] }).then(() => { terminalEnded = true; });
+  await new Promise(r => setTimeout(r, 40));
+  assert.equal(terminalEnded, true, "terminal event must not auto-rearm its consumed lease");
+  await terminalEndPromise;
+  assert.equal(fs.existsSync(leasePath), false);
+
   // A failed/aborted turn (e.g. 502/timeout error awaiting Pi auto_retry) must
-  // NOT hold agent_end or auto-rearm a released wait lease, while preserving
-  // lastEventReleasedLease so the recovered normal turn still auto-rearms once.
+  // not hold agent_end or auto-rearm a released terminal lease.
   await emit("agent_start");
   let errorEnded = false;
   const errorEndPromise = emit("agent_end", { type: "agent_end", messages: [{ role: "assistant", stopReason: "error", errorMessage: "Streaming response failed: [502]" }] }).then(() => { errorEnded = true; });
@@ -92,26 +104,32 @@ try {
   await errorEndPromise;
   assert.equal(fs.existsSync(leasePath), false, "error turn must not auto-rearm a released wait lease");
 
-  // Preserve the mac-mini regression fix: if the event resumes a turn while
-  // the original producer remains alive and the model does not explicitly
-  // re-arm, agent_end auto-rearms once within the original expiry.
+  // Preserve the one-time safety net for a non-terminal progress wake. The
+  // original OS process incarnation, not PID existence alone, authorizes it.
+  const progressArm = await registeredTool.execute("arm-progress", { itemKey, reason: "wait for progress", wakeCondition: "progress", leaseSeconds: 60, producerPid: process.pid, producerMarkerPath: marker }, undefined, undefined, ctx);
+  let progressEnded = false;
+  const progressEndPromise = emit("agent_end", { type: "agent_end", messages: [{ role: "assistant", stopReason: "stop" }] }).then(() => { progressEnded = true; });
+  fs.writeFileSync(path.join(root, taskId, "evt-progress.json"), JSON.stringify(event(progressArm.details, { eventId: "evt-progress", sequence: 2, message: "progress wake", level: "green", state: "progress", actionable: false, terminal: false })));
+  await waitUntil(() => progressEnded); await progressEndPromise;
+  assert.equal(sent.length, 2); assert.match(sent[1].text, /progress wake/);
+
   await emit("agent_start");
   let autoEnded = false;
   const autoEndPromise = emit("agent_end", { type: "agent_end", messages: [{ role: "assistant", stopReason: "stop" }] }).then(() => { autoEnded = true; });
   await new Promise(r => setTimeout(r, 80));
   assert.equal(autoEnded, false);
-  assert.equal(fs.existsSync(leasePath), true, "released live-producer lease must auto-rearm once");
-  fs.writeFileSync(path.join(root, taskId, "evt-auto-wake.json"), JSON.stringify(event(arm.details, { eventId: "evt-auto-wake", sequence: 2, message: "auto-rearm wake", level: "green", state: "progress", actionable: false, terminal: false })));
+  assert.equal(fs.existsSync(leasePath), true, "released non-terminal live-producer lease must auto-rearm once");
+  fs.writeFileSync(path.join(root, taskId, "evt-auto-wake.json"), JSON.stringify(event(progressArm.details, { eventId: "evt-auto-wake", sequence: 3, message: "auto-rearm wake", level: "green", state: "progress", actionable: false, terminal: false })));
   await waitUntil(() => autoEnded); await autoEndPromise;
-  assert.equal(sent.length, 2); assert.match(sent[1].text, /auto-rearm wake/);
-  assert.equal(sent[1].text.split("\n").length, 2, "signal notifications must not append policy boilerplate either");
-  assert.ok(sent[1].text.endsWith("auto-rearm wake"), "the original signal message is preserved without a footer");
-  assert.doesNotMatch(sent[1].text, /For signals, partial\/expired results|a signal or terminal hint alone does not prove completion/);
+  assert.equal(sent.length, 3); assert.match(sent[2].text, /auto-rearm wake/);
+  assert.equal(sent[2].text.split("\n").length, 2, "signal notifications must not append policy boilerplate either");
+  assert.ok(sent[2].text.endsWith("auto-rearm wake"), "the original signal message is preserved without a footer");
+  assert.doesNotMatch(sent[2].text, /For signals, partial\/expired results|a signal or terminal hint alone does not prove completion/);
   await emit("agent_start");
 
   // Replay is consumed/deduped and cannot inject twice.
   fs.writeFileSync(path.join(root, taskId, "evt-replay.json"), JSON.stringify(event(arm.details, { eventId: "evt-valid", sequence: 1 })));
-  await new Promise(r => setTimeout(r, 120)); assert.equal(sent.length, 2);
+  await new Promise(r => setTimeout(r, 120)); assert.equal(sent.length, 3);
 
   // Protocol-v1 directed events remain compatible for a busy live worker,
   // while ownership is still checked against the durable registry.
@@ -119,20 +137,20 @@ try {
     level: "yellow", source: "legacy-watcher", message: "legacy busy notification",
     itemId: legacyItemId, to: taskId, ts: Math.floor(Date.now() / 1000),
   }));
-  await waitUntil(() => sent.length === 3);
-  assert.match(sent[2].text, /legacy busy notification/);
+  await waitUntil(() => sent.length === 4);
+  assert.match(sent[3].text, /legacy busy notification/);
   await emit("agent_start");
   fs.writeFileSync(path.join(root, taskId, "evt-legacy-unowned.json"), JSON.stringify({
     level: "yellow", source: "legacy-watcher", message: "must not deliver",
     itemId: "999999", to: taskId, ts: Math.floor(Date.now() / 1000),
   }));
   await new Promise(r => setTimeout(r, 100));
-  assert.equal(sent.length, 3, "legacy compatibility must still enforce ownership");
+  assert.equal(sent.length, 4, "legacy compatibility must still enforce ownership");
 
   // Expired events are ignored even with otherwise valid identity.
   const rearm = await registeredTool.execute("rearm", { itemKey, reason: "expiry", wakeCondition: "fresh only", leaseSeconds: 60, producerPid: process.pid, producerMarkerPath: marker }, undefined, undefined, ctx);
   fs.writeFileSync(path.join(root, taskId, "evt-expired.json"), JSON.stringify(event(rearm.details, { eventId: "evt-expired", expiresAt: new Date(Date.now() - 1000).toISOString() })));
-  await new Promise(r => setTimeout(r, 120)); assert.equal(sent.length, 3);
+  await new Promise(r => setTimeout(r, 120)); assert.equal(sent.length, 4);
 
   // Already-armed wait lease must NOT block agent_end on error, aborted, or willRetry turns,
   // while keeping the lease intact on disk so a recovered normal turn still holds as expected.
