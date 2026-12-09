@@ -27,6 +27,9 @@ This section describes the current source changes, not a published release. No r
 
 ### Fixed / 修复
 
+- **Fresh main session initialization:** Pi can supply a session path before its parent directory exists (reproduced on Pi 1.8.0). Create missing parent directories before canonicalization, without writing the transcript or relaxing identity/controller checks. Added a missing-directory cold-start regression and an opt-in installed-CLI RPC smoke test (`npm run test:pi`).
+  **修复新主会话初始化：** Pi 可能在父目录创建前提供 session 路径（已在 Pi 1.8.0 复现）。规范化路径前创建缺失父目录，不写入 transcript，不放宽身份校验或 controller 排他。新增缺失目录冷启动回归测试及可选的真实 Pi CLI RPC 冒烟测试（`npm run test:pi`）。
+
 - **Let completed workers settle after terminal notifications:** terminal worker events now permanently consume their wait lease instead of entering one-time auto-rearm at the final `agent_end`. Non-terminal auto-rearm remains available, but is bound to a SHA-256 digest of the producer's OS start identity and command, so a reused PID cannot impersonate an exited watcher. Previously, a one-shot watcher could publish complete terminal results and exit, then PID reuse made `process.kill(pid, 0)` look live; the old multi-hour lease was restored, preventing `agent_settled`, `session_shutdown`, MCP cleanup and worker exit.
   **修复终态通知后 worker 无法正常退出：** worker 终态事件现在会永久消费 wait lease，不再在最终 `agent_end` 进入一次性 auto-rearm。非终态 auto-rearm 仍保留，但绑定 producer 的 OS 启动身份与命令 SHA-256 摘要，PID 复用不能冒充已退出 watcher。此前一次性 watcher 发布完整终态结果并退出后，复用的 PID 会被 `process.kill(pid, 0)` 误判为存活，旧的数小时 lease 被重新写回，导致 `agent_settled`、`session_shutdown`、MCP 清理与 worker 退出全部被阻塞。
 

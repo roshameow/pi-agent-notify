@@ -52,6 +52,29 @@ const outboxes = () => fs.readdirSync(path.join(state, "outbox")).filter((name) 
 async function ack(child) { const n = child.events.filter((e) => e.type === "acked").length; child.send({ type: "ack" }); await until(() => child.events.filter((e) => e.type === "acked").length > n, "ack user message"); }
 
 try {
+  // Pi can expose a session filename before creating its directory or JSONL.
+  // Resolve through a symlinked ancestor without inventing a session header.
+  const lazyId = "lazy-main-session";
+  const sessionsRoot = path.join(root, "actual-sessions");
+  fs.mkdirSync(sessionsRoot);
+  const alias = path.join(root, "sessions-alias"); fs.symlinkSync(sessionsRoot, alias, "dir");
+  const lazyFile = path.join(alias, "new", "nested", `${lazyId}.jsonl`);
+  assert.equal(fs.existsSync(path.dirname(lazyFile)), false);
+  const lazyRegistry = () => JSON.parse(fs.readFileSync(path.join(inbox, ".main-sessions", `${lazyId}.json`)));
+  let lazy = start({ sessionId: lazyId, sessionFile: lazyFile }); await ready(lazy);
+  const lazyOriginal = lazyRegistry();
+  assert.equal(lazyOriginal.sessionFile, path.join(fs.realpathSync(sessionsRoot), "new", "nested", `${lazyId}.jsonl`));
+  assert.equal(fs.existsSync(lazyFile), false, "only Pi may create the session transcript");
+  lazy.send({ type: "reload" }); await until(() => lazy.events.some((e) => e.type === "reloaded"), "lazy session reload");
+  assert.equal(lazyRegistry().runId, lazyOriginal.runId);
+  assert.equal(lazyRegistry().nonce, lazyOriginal.nonce);
+  fs.writeFileSync(lazyFile, JSON.stringify({ type: "session", version: 3, id: lazyId, cwd }) + "\n");
+  await shutdown(lazy);
+  lazy = start({ sessionId: lazyId, sessionFile: lazyFile }); await ready(lazy);
+  assert.equal(lazyRegistry().runId, lazyOriginal.runId);
+  assert.equal(lazyRegistry().nonce, lazyOriginal.nonce);
+  await shutdown(lazy);
+
   // Before the first migration an old live Pi has a registry but no flock.
   // It must still exclude another controller for the same exact session.
   fs.mkdirSync(path.join(inbox, ".main-sessions"), { recursive: true });

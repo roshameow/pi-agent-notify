@@ -217,6 +217,8 @@ Receiver-owned 存活判断 **不依赖** 已退出父进程的 heartbeat。旧 
 
 Python guardian 通过 POSIX 排他 `flock` 持有 `<identity>.controller`，直到 Pi 关闭私有 pipe，异常退出也会关闭。被排他的进程停止摄取通知并请求 Pi shutdown，避免继续作为第二个 transcript writer。陈旧 PID 元数据不等于锁；**绝不可删除 controller lock 文件绕过竞争**。Controller 脚本必须与 sender 配套安装，notify/state roots 保持不变。
 
+**新建主会话启动（包括 Pi 1.8.0）：** Pi 可能先提供 session 路径，尚未创建目录或 JSONL。Receiver 仅以私有权限创建缺失的父目录，再解析其 canonical 路径；transcript 及 header 仍由 Pi 创建，避免 `session_start` 在通知注册前因 `ENOENT` 失败。既有 header/identity 校验和 controller 排他机制不变。若旧版 receiver 已出现该故障，加载更新源码后在受影响的空闲主会话执行 `/reload`（或重启）；若需保留 worker，请遵循下文 prepared-upgrade 指南。仅有工具注册成功或 `notify_heartbeat` 返回 INACTIVE，并不证明 receiver 已初始化。
+
 只有精确 ID 能离线路由，且必须存在持久身份并通过 canonical session header 校验：
 
 ```bash
@@ -343,6 +345,7 @@ Sender、父进程、worker 必须使用一致的 inbox/state 覆盖；应在启
 ```bash
 npm ci
 npm test                 # 与 npm run check 相同的测试套件
+npm run test:pi          # 可选：已安装 Pi 启动冒烟测试（PI_BIN 可指定命令）
 npm pack --dry-run       # 核对实际发布文件 allowlist
 git diff --check
 ```
@@ -353,7 +356,9 @@ GitHub Actions CI（`.github/workflows/ci.yml`）配置为在 push 到 `main` �
 
 真实 OS 子进程搭配可控 Pi API/JSONL fixture，验证 main SIGKILL/cold restart、离线精确 sender/TTL、同 session controller 排他及 shutdown 请求、首次 reload 身份保留、扫描/同进程 reload 不重复入队、持久 receipt 前后崩溃、错误 nonce 隔离、父进程退出后的 receiver-owned 投递与 fork 隔离。Sender 测试还拒绝 receiver PID/task/cwd/key 集合/新鲜度不匹配及未知 ownership mode。
 
-这些是 **fixture/回归测试**，不是 live model/RMUX 父进程升级测试、任意 worker restart recovery、主机故障保证或 Pi/provider 兼容矩阵。生产升级前需验证配套 durable 集成。可复现检查方法：用 `npm pack --dry-run` 检查发布内容，不能仅相信 ignore；queue acceptance/`message_end` 不等于磁盘 ACK；24 小时离线身份窗口不会延长一小时事件 TTL。
+Cold-start fixture 还验证经符号链接祖先访问缺失的多级 session 目录、不提前创建 JSONL，以及 reload 和真实落盘后重启时身份保持不变。`npm run test:pi` 单独使用临时 agent/session/notify 目录，以 offline RPC 模式启动已安装的 Pi CLI，不发起模型请求、不修改用户状态，核验首次 transcript 落盘前的启动、receiver 状态与持久身份。该冒烟测试需主动执行，不属于当前 CI 套件。
+
+这些是 **fixture/回归测试与启动冒烟测试**，不是 live model/RMUX 父进程升级测试、任意 worker restart recovery、主机故障保证或 Pi/provider 兼容矩阵。生产升级前需验证配套 durable 集成。可复现检查方法：用 `npm pack --dry-run` 检查发布内容，不能仅相信 ignore；queue acceptance/`message_end` 不等于磁盘 ACK；24 小时离线身份窗口不会延长一小时事件 TTL。
 
 ## 公共文档与私有材料
 

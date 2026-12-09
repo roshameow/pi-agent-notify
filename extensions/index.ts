@@ -545,7 +545,11 @@ function canonicalSessionFile(ctx: any): string {
 	try { return fs.realpathSync(resolved); }
 	catch (error: any) {
 		if (error.code !== "ENOENT") throw error;
-		return path.join(fs.realpathSync(path.dirname(resolved)), path.basename(resolved));
+		// Pi may allocate a session path before creating even its parent directory.
+		// Create only the directory, leaving JSONL creation/header ownership to Pi.
+		const dir = path.dirname(resolved);
+		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+		return path.join(fs.realpathSync(dir), path.basename(resolved));
 	}
 }
 

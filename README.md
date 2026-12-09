@@ -217,6 +217,8 @@ A persistent main stores identity at `main-identities/<sha256(sessionId)[0:24]>.
 
 A Python guardian holds `<identity>.controller` with exclusive POSIX `flock` until Pi closes its private pipe, including abrupt exit. Exclusion disables notification ingestion and requests Pi shutdown so the excluded process does not remain a second transcript writer. Stale PID metadata is not the lock; **never delete a controller lock file to bypass contention**. Keep the controller script installed alongside the sender and keep notify/state roots unchanged.
 
+**Fresh main sessions (including Pi 1.8.0):** Pi may provide a session path before its directory or JSONL exists. The receiver creates only the missing parent directories with private permissions, then resolves their canonical path; Pi still owns creation of the transcript and its header. This avoids `session_start` failing with `ENOENT` before notification registration. Existing header/identity and exclusive-controller checks are unchanged. If an older receiver failed this way, load the updated source and `/reload` the affected idle main session (or restart it); follow the prepared-upgrade guidance below if preserving workers. A registered tool or an inactive `notify_heartbeat` status alone is not proof that the receiver initialized.
+
 Only exact IDs can route offline, and only with a persisted identity whose canonical session header validates:
 
 ```bash
@@ -343,6 +345,7 @@ From a source checkout (tests/dev dependencies are not shipped in the runtime pa
 ```bash
 npm ci
 npm test                 # same suite as npm run check
+npm run test:pi          # optional installed-Pi startup smoke test (PI_BIN overrides pi)
 npm pack --dry-run       # inspect the actual published file allowlist
 git diff --check
 ```
@@ -353,7 +356,9 @@ Tests cover generic item keys, v1 worker/main ingestion and legacy pending routi
 
 Real OS subprocess tests with a controllable Pi API/JSONL fixture exercise main SIGKILL/cold restart, offline exact sender/TTL, same-session controller contention and shutdown request, first-reload identity preservation, no per-scan/same-process-reload duplicate queueing, crashes before/after persisted receipts, wrong-nonce quarantine, receiver-owned delivery after parent exit and fork isolation. Sender tests also refuse receiver PID/task/cwd/key-set/freshness mismatches and unknown ownership modes.
 
-These are **fixture/regression tests**, not a live model/RMUX parent-upgrade test, arbitrary worker-restart recovery, a host-failure guarantee or a Pi/provider compatibility matrix. Validate the matching durable integration before production upgrades. Reproducible checks: inspect `npm pack --dry-run` rather than trusting ignore rules; queue acceptance/`message_end` alone is not a disk ACK; a 24-hour offline identity does not extend a one-hour event TTL.
+The cold-start fixture also checks a missing nested session directory through a symlinked ancestor, no premature JSONL creation, and stable identity across reload and later restart. `npm run test:pi` separately launches the installed Pi CLI in offline RPC mode with temporary agent/session/notify directories, no model requests and no user-state changes, verifying startup, receiver status and persisted identity before the first transcript write. This smoke test is opt-in and is not part of the configured CI suite.
+
+These are **fixture/regression and startup smoke tests**, not a live model/RMUX parent-upgrade test, arbitrary worker-restart recovery, a host-failure guarantee or a Pi/provider compatibility matrix. Validate the matching durable integration before production upgrades. Reproducible checks: inspect `npm pack --dry-run` rather than trusting ignore rules; queue acceptance/`message_end` alone is not a disk ACK; a 24-hour offline identity does not extend a one-hour event TTL.
 
 ## Public documentation and private material
 
